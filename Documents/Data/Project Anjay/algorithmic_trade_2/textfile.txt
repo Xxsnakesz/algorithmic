@@ -1,0 +1,278 @@
+You are a senior quantitative trading systems engineer.
+
+Build a fully production-ready, scalable quantitative trading framework in Python for XAUUSD using Amazon Chronos-2 as forecasting engine.
+
+The system must prioritize capital preservation and enforce minimum Risk:Reward of 1:1.5 on every trade.
+
+No pseudocode.
+No placeholders.
+Output complete executable Python code only.
+
+====================================================
+SYSTEM OBJECTIVE
+
+Asset: XAUUSD
+
+Timeframe: H1 (configurable)
+
+Forecast engine: Chronos-2
+
+Risk per trade: configurable (default 1%)
+
+Minimum RR: 1:1.5 (hard constraint)
+
+Capital preservation prioritized over winrate
+
+====================================================
+ARCHITECTURE REQUIREMENTS
+
+Use clean modular OOP structure.
+
+Project structure:
+
+/core
+data_engine.py
+feature_engine.py
+forecast_engine.py
+signal_engine.py
+risk_manager.py
+trade_manager.py
+backtest_engine.py
+forward_engine.py
+performance.py
+/config
+config.py
+main.py
+
+All components must be scalable to multi-asset in the future.
+
+====================================================
+
+DATA ENGINE
+====================================================
+
+Load OHLCV from CSV
+
+Clean missing values
+
+Enforce proper datetime indexing
+
+Prevent lookahead bias
+
+Simulate spread and slippage
+
+Allow live API integration later
+
+====================================================
+2) FEATURE ENGINE
+
+Compute:
+
+EMA50
+
+EMA200
+
+ATR(14)
+
+Rolling ATR 30-day average
+
+Optional ADX filter
+
+All indicators must use only historical data
+
+====================================================
+3) FORECAST ENGINE (Chronos-2)
+
+Load pretrained Chronos-2 model
+
+Generate 12-step ahead forecast
+
+Extract:
+
+mean
+
+10% quantile
+
+90% quantile
+
+Compute:
+
+slope
+
+expected range
+
+No model retraining inside backtest
+
+Forecast must use past data only
+
+====================================================
+4) SIGNAL ENGINE
+
+Long conditions:
+
+slope > 0
+
+price > EMA200
+
+EMA50 > EMA200
+
+expected range > 1.2 * ATR
+
+Short conditions:
+
+slope < 0
+
+price < EMA200
+
+EMA50 < EMA200
+
+expected range > 1.2 * ATR
+
+====================================================
+5) RISK MANAGEMENT (STRICT)
+
+Risk per trade default 1%
+
+Hard minimum RR = 1:1.5
+
+If projected RR < 1.5 → no trade
+
+Max 1 open position
+
+Max daily loss 3%
+
+Max 3 consecutive losses
+
+Volatility kill switch:
+ATR > 2.5 * rolling ATR avg
+
+News filter placeholder (ready for API)
+
+Position size formula:
+PositionSize = (AccountBalance * Risk%) / StopLossDistance
+
+====================================================
+6) TRADE MANAGEMENT
+
+Stop loss based on ATR or structure
+
+TP1 = 1R
+
+TP2 = 1.5R (minimum exit)
+
+Optional trailing after TP1
+
+Intrabar simulation using High/Low logic
+
+Move SL to breakeven after TP1
+
+====================================================
+7) BACKTEST ENGINE
+
+Proper bar-by-bar simulation
+
+No lookahead bias
+
+Maintain:
+
+Equity curve
+
+Trade log (CSV)
+
+Daily PnL
+
+Drawdown tracking
+
+Compute metrics:
+
+Winrate
+
+Profit factor
+
+Sharpe ratio
+
+Sortino ratio
+
+Max drawdown
+
+Expectancy
+
+Risk of ruin estimate
+
+====================================================
+8) WALK-FORWARD VALIDATION
+
+Split data into:
+Train
+Test
+Forward
+
+Validate performance stability
+
+Print performance comparison table
+
+====================================================
+9) MONTE CARLO SIMULATION
+
+Resample trade outcomes 1000 times
+
+Compute:
+
+Worst-case drawdown
+
+95% confidence DD
+
+Equity variance
+
+Output summary statistics
+
+====================================================
+10) FORWARD TEST ENGINE
+
+Real-time loop mode
+
+Paper trading logic
+
+Risk management enforced
+
+Save trades to CSV
+
+Ready for MT5 integration
+
+Telegram notification support
+
+====================================================
+11) CONFIG SYSTEM
+
+All parameters must be adjustable from config.py:
+
+Risk %
+
+RR ratio
+
+ATR multiplier
+
+Forecast horizon
+
+Spread
+
+Slippage
+
+Initial capital
+
+====================================================
+OUTPUT REQUIREMENTS
+
+Full multi-file code
+
+Clean structure
+
+Production-ready
+
+VPS deployable
+
+No explanation text
+
+Only code output
+
+End.

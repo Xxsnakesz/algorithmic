@@ -1,0 +1,365 @@
+================================================================================
+PROMPT IMPLEMENTASI UPGRADE — XAUUSD Quantitative Trading Framework (Chronos-2)
+Gunakan prompt ini di Claude Opus untuk implementasi penuh.
+================================================================================
+
+KONTEKS PROJECT:
+Ini adalah quantitative trading framework untuk XAUUSD menggunakan Amazon Chronos-2
+sebagai forecasting engine. Struktur project saat ini:
+
+algorithmic_trade_2/
+├── config/config.py          # TradingConfig dataclass, semua parameter
+├── core/
+│   ├── data_engine.py        # Load & clean OHLCV CSV
+│   ├── feature_engine.py     # EMA 50/200, ATR, ADX
+│   ├── forecast_engine.py    # Chronos-2 wrapper, output ForecastResult(mean, q_low, q_high, slope, expected_range)
+│   ├── signal_engine.py      # LONG/SHORT/FLAT dari forecast + EMA
+│   ├── risk_manager.py       # R:R filter, daily loss, consecutive loss, volatility kill
+│   ├── trade_manager.py      # SL/TP/trailing stop, partial close
+│   ├── backtest_engine.py    # Bar-by-bar backtest + walk_forward()
+│   ├── forward_engine.py     # Paper trading loop
+│   └── performance.py        # Metrics (Sharpe, Sortino, DD) + Monte Carlo
+├── main.py                   # CLI: backtest | walkforward | montecarlo | forward | all
+└── data/XAUUSD_H1.csv        # OHLCV data
+
+ForecastResult dataclass:
+    mean: np.ndarray           # mean forecast 12 bar ke depan
+    q_low: np.ndarray          # quantile 10%
+    q_high: np.ndarray         # quantile 90%
+    slope: float               # OLS slope dari mean forecast
+    expected_range: float      # rata-rata (q_high - q_low)
+
+TradingConfig key params:
+    chronos_model_id = "amazon/chronos-t5-small"
+    forecast_horizon = 12
+    context_length   = 512
+    num_samples      = 20
+    device           = "cpu"   # bisa "cuda" atau "mps"
+    ema_fast         = 50
+    ema_slow         = 200
+    atr_period       = 14
+    risk_per_trade   = 0.01
+    min_rr           = 1.5
+
+================================================================================
+UPGRADE PLAN — IMPLEMENTASI PENUH (4 FASE)
+================================================================================
+
+--------------------------------------------------------------------------------
+FASE 1: WALK-FORWARD + MONTE CARLO TERINTEGRASI
+--------------------------------------------------------------------------------
+
+TUGAS:
+Modifikasi method walk_forward() di core/backtest_engine.py supaya setelah
+setiap segmen (Train/Test/Forward) langsung menjalankan Monte Carlo simulation,
+lalu menampilkan satu tabel perbandingan gabungan yang mencakup semua metrics
+sekaligus kolom Monte Carlo per segmen.
+
+REQUIREMENT:
+1. Setelah setiap segmen backtest selesai, panggil performance.monte_carlo(trades, initial_capital)
+2. Gabungkan metrics backtest + metrics monte carlo menjadi satu row per segmen
+3. Tabel output harus mencakup kolom:
+   - total_trades, winrate, profit_factor, sharpe_ratio, max_drawdown, total_pnl
+   - mc_worst_dd, mc_95_dd, mc_equity_variance (dari monte carlo)
+4. Jangan ubah interface public method walk_forward() — tidak ada parameter baru
+5. Tambah command "walkforward_mc" di main.py sebagai alias yang menjalankan
+   walk_forward() yang sudah diupgrade ini
+6. Semua perubahan harus backward compatible — command lama tetap berjalan
+
+FILE YANG DIMODIFIKASI:
+- core/backtest_engine.py  (method walk_forward)
+- main.py                  (tambah command walkforward_mc)
+
+--------------------------------------------------------------------------------
+FASE 2: FINE-TUNING CHRONOS-2 DENGAN DATA XAUUSD
+--------------------------------------------------------------------------------
+
+TUGAS:
+Buat file core/finetune_engine.py baru yang mengimplementasikan fine-tuning
+Chronos-2 menggunakan data XAUUSD historis, lalu integrasikan ke pipeline
+sehingga ForecastEngine bisa memilih antara model pre-trained atau fine-tuned.
+
+REQUIREMENT:
+1. Buat class FinetuneEngine di core/finetune_engine.py dengan:
+   - method prepare_dataset(df: pd.DataFrame) -> Dataset
+     Sliding window dari close price, window_size = context_length, stride = 1
+     Format sesuai HuggingFace Dataset yang kompatibel dengan ChronosPipeline
+   - method finetune(df: pd.DataFrame, output_dir: str) -> str
+     Load ChronosPipeline, set ke training mode
+     Training dengan AdamW optimizer, learning rate 1e-4, max 3 epoch
+     Early stopping jika validation loss tidak turun setelah 1 epoch
+     Save fine-tuned model ke output_dir (format HuggingFace)
+     Return path model yang disimpan
+   - method evaluate(df: pd.DataFrame, model_path: str) -> dict
+     Bandingkan MAE dan MAPE antara model pre-trained vs fine-tuned
+     Return dict: {"pretrained_mae": float, "finetuned_mae": float, "improvement_pct": float}
+
+2. Modifikasi TradingConfig di config/config.py — tambah parameter:
+   - use_finetuned_model: bool = False
+   - finetuned_model_path: Optional[str] = None
+   - finetune_epochs: int = 3
+   - finetune_lr: float = 1e-4
+   - finetune_val_ratio: float = 0.1
+
+3. Modifikasi ForecastEngine di core/forecast_engine.py:
+   - Jika cfg.use_finetuned_model = True dan cfg.finetuned_model_path ada,
+     load model dari path lokal tersebut alih-alih dari HuggingFace Hub
+   - Interface predict() tidak berubah, tetap return ForecastResult
+
+4. Tambah command "finetune" di main.py:
+   python main.py finetune
+   → Load data CSV, jalankan FinetuneEngine.finetune(), print evaluation comparison
+
+FILE YANG DIBUAT/DIMODIFIKASI:
+- core/finetune_engine.py   (BARU)
+- config/config.py          (tambah params)
+- core/forecast_engine.py   (conditional model loading)
+- main.py                   (tambah command finetune)
+
+DEPENDENCIES BARU:
+- transformers>=4.40.0
+- datasets>=2.18.0
+- accelerate>=0.28.0
+
+--------------------------------------------------------------------------------
+FASE 3: ENSEMBLE MODEL — CHRONOS-2 + XGBOOST + LSTM
+--------------------------------------------------------------------------------
+
+TUGAS:
+Buat infrastructure ensemble yang menggabungkan 3 model menjadi satu signal
+akhir. Setiap model vote LONG(1) / SHORT(-1) / FLAT(0). Signal final hanya
+diterima jika minimal 2 dari 3 model setuju arah yang sama.
+
+REQUIREMENT:
+
+--- 3A. XGBoost Model ---
+Buat class XGBoostForecaster di core/xgboost_engine.py:
+- Feature set yang dipakai (semua tersedia dari feature_engine.py):
+    close, open, high, low, volume,
+    ema_fast, ema_slow, atr, atr_rolling_avg, adx,
+    return_1, return_5, return_20  (pct change, hitung di sini)
+    hl_spread = (high - low) / close
+    candle_body = abs(close - open) / (high - low + 1e-9)
+- Label: arah close 12 bar ke depan (+1 naik, -1 turun) dengan threshold 0.3× ATR
+- Method train(df: pd.DataFrame) -> None
+    Split 80/20 tanpa shuffle (time-aware)
+    XGBClassifier: n_estimators=500, max_depth=5, learning_rate=0.02, subsample=0.8
+    Early stopping rounds=50
+    Save model ke output/xgboost_model.json
+- Method predict(bar: pd.Series, df_context: pd.DataFrame) -> int
+    Return +1, -1, atau 0 (0 jika probabilitas < 0.55 threshold)
+- Method load(path: str) -> None
+    Load model dari file
+
+--- 3B. LSTM Model ---
+Buat class LSTMForecaster di core/lstm_engine.py menggunakan PyTorch:
+- Architecture:
+    Input: sequence 64 bar × 8 fitur (close_normalized, ema_fast_norm, ema_slow_norm,
+           atr_norm, adx_norm, return_1, hl_spread, candle_body)
+    LSTM: 2 layers, hidden_size=128, dropout=0.2
+    FC: 128 → 64 → 3 (LONG/SHORT/FLAT dengan softmax)
+- Method train(df: pd.DataFrame) -> None
+    Sliding window dataset, stride=1
+    Adam optimizer, lr=1e-3, weight_decay=1e-5
+    Max 50 epoch dengan early stopping patience=10
+    Save model state_dict ke output/lstm_model.pt
+    Save scaler parameters ke output/lstm_scaler.json
+- Method predict(df_context: pd.DataFrame) -> int
+    Ambil 64 bar terakhir, normalize dengan saved scaler
+    Return argmax class: 0=LONG, 1=SHORT, 2=FLAT (mapped ke +1, -1, 0)
+- Method load(model_path: str, scaler_path: str) -> None
+
+--- 3C. Ensemble Engine ---
+Buat class EnsembleEngine di core/ensemble_engine.py:
+- __init__(cfg: TradingConfig):
+    Inisialisasi ForecastEngine (Chronos-2)
+    Inisialisasi XGBoostForecaster
+    Inisialisasi LSTMForecaster
+- Method predict(bar: pd.Series, close_series: pd.Series, df_context: pd.DataFrame) -> Tuple[int, dict]:
+    Dapatkan vote dari masing-masing model:
+        chronos_vote  = +1/0/-1 dari slope + expected_range (sama seperti signal_engine sekarang)
+        xgboost_vote  = +1/0/-1 dari XGBoostForecaster.predict()
+        lstm_vote     = +1/0/-1 dari LSTMForecaster.predict()
+    Hitung weighted voting:
+        chronos weight = 0.4, xgboost weight = 0.35, lstm weight = 0.25
+        score = chronos_vote×0.4 + xgboost_vote×0.35 + lstm_vote×0.25
+        if score > 0.30  → return LONG(+1)
+        if score < -0.30 → return SHORT(-1)
+        else             → return FLAT(0)
+    Return (final_signal, detail_dict) dimana detail_dict berisi vote masing-masing + score
+- Method train_all(df: pd.DataFrame) -> None
+    Panggil XGBoostForecaster.train() dan LSTMForecaster.train()
+    (Chronos-2 tidak butuh training)
+- Method load_all() -> None
+    Load XGBoost dan LSTM model dari output/ jika file ada
+    Jika tidak ada, raise RuntimeError dengan pesan jelas
+
+--- 3D. Integrasi ke BacktestEngine dan ForwardEngine ---
+Modifikasi TradingConfig — tambah:
+    use_ensemble: bool = False
+    ensemble_xgb_path: Optional[str] = "output/xgboost_model.json"
+    ensemble_lstm_path: Optional[str] = "output/lstm_model.pt"
+    ensemble_lstm_scaler_path: Optional[str] = "output/lstm_scaler.json"
+    ensemble_chronos_weight: float = 0.40
+    ensemble_xgb_weight: float = 0.35
+    ensemble_lstm_weight: float = 0.25
+
+Modifikasi BacktestEngine:
+    Jika cfg.use_ensemble = True:
+        Gunakan EnsembleEngine.predict() alih-alih ForecastEngine.predict() + SignalEngine.evaluate()
+        Log detail vote per trade ke trade log
+
+Modifikasi ForwardEngine dengan cara yang sama.
+
+Tambah command di main.py:
+    python main.py train_ensemble
+    → Jalankan BacktestEngine.run() dulu untuk dapat df dengan features
+    → Panggil EnsembleEngine.train_all(df)
+    → Print training summary
+
+FILE YANG DIBUAT/DIMODIFIKASI:
+- core/xgboost_engine.py    (BARU)
+- core/lstm_engine.py       (BARU)
+- core/ensemble_engine.py   (BARU)
+- config/config.py          (tambah ensemble params)
+- core/backtest_engine.py   (conditional ensemble usage)
+- core/forward_engine.py    (conditional ensemble usage)
+- main.py                   (tambah command train_ensemble)
+
+DEPENDENCIES BARU:
+- xgboost>=2.0.0
+- scikit-learn>=1.3.0   (untuk LabelEncoder, train_test_split)
+
+--------------------------------------------------------------------------------
+FASE 4: MULTI-MODAL INPUT — DXY, VIX, COT DATA
+--------------------------------------------------------------------------------
+
+TUGAS:
+Tambahkan macro data (DXY, VIX) sebagai additional filter di SignalEngine.
+Tambahkan COT (Commitment of Traders) positioning data sebagai weekly filter.
+Semua data ini OPSIONAL — jika tidak tersedia, sistem tetap berjalan normal.
+
+REQUIREMENT:
+
+--- 4A. Macro Data Fetcher ---
+Buat class MacroDataFetcher di core/macro_engine.py:
+- Method fetch_dxy(start_date: str, end_date: str) -> pd.DataFrame
+    Download DXY (DX-Y.NYB) dari yfinance, daily OHLCV
+    Return df dengan index datetime, kolom: dxy_close, dxy_return_1d, dxy_sma20
+- Method fetch_vix(start_date: str, end_date: str) -> pd.DataFrame
+    Download VIX (^VIX) dari yfinance, daily close
+    Return df dengan kolom: vix_close, vix_sma20, vix_regime (LOW/MED/HIGH)
+    vix_regime: LOW jika < 15, HIGH jika > 25, MED sisanya
+- Method fetch_cot_gold(start_date: str, end_date: str) -> pd.DataFrame
+    Download COT data dari CFTC public URL (https://www.cftc.gov/dea/newcot/deacot.zip)
+    Filter untuk Gold (COMEX GOLD - COMMODITY CODE 088691)
+    Return df weekly dengan kolom:
+        cot_net_noncommercial (Large Speculator net long)
+        cot_net_commercial    (Hedger net position)
+        cot_positioning_bias  (+1 jika spec net long > 0, -1 jika < 0)
+- Method merge_with_ohlcv(df_ohlcv: pd.DataFrame, df_macro: pd.DataFrame) -> pd.DataFrame
+    Merge macro data ke OHLCV dengan forward-fill (pakai data macro terakhir yang tersedia)
+    Tidak ada lookahead bias — hanya gunakan data macro yang sudah available di bar tersebut
+
+--- 4B. Macro Filter di SignalEngine ---
+Modifikasi SignalEngine.evaluate() di core/signal_engine.py:
+    Tambah optional parameter: macro_bar: Optional[pd.Series] = None
+    Jika macro_bar ada, tambahkan filter berikut:
+    
+    DXY Filter (Gold vs Dollar biasanya inverse):
+        Jika signal LONG:
+            blocked jika dxy_return_1d > +0.5% (dollar menguat tajam → negatif untuk gold)
+        Jika signal SHORT:
+            blocked jika dxy_return_1d < -0.5% (dollar melemah tajam → negatif untuk short gold)
+    
+    VIX Filter:
+        Jika vix_regime == "HIGH" (> 25): blokir semua signal (terlalu volatile, unpredictable)
+        Jika vix_regime == "LOW" (< 15): longgarkan expected_range_atr_mult dari 1.2 → 1.0
+    
+    COT Filter (weekly, forward-filled):
+        Jika signal LONG tapi cot_positioning_bias == -1 (institutional net short gold):
+            Kurangi signal confidence (signal hanya lolos jika slope > threshold × 1.5)
+        Jika signal LONG dan cot_positioning_bias == +1: pass langsung
+
+--- 4C. Pipeline Update ---
+Modifikasi TradingConfig — tambah:
+    use_macro_filter: bool = False
+    macro_data_path: Optional[str] = "data/macro_data.csv"  # pre-fetched cache
+    dxy_block_threshold: float = 0.005     # 0.5%
+    vix_high_threshold: float = 25.0
+    vix_low_threshold: float = 15.0
+
+Modifikasi DataEngine.load() di core/data_engine.py:
+    Jika cfg.use_macro_filter = True dan macro_data_path ada:
+        Load dan merge macro data ke df_ohlcv sebelum return
+
+Modifikasi BacktestEngine agar teruskan macro columns ke SignalEngine.evaluate()
+
+Tambah command di main.py:
+    python main.py fetch_macro
+    → Fetch DXY + VIX + COT, merge, save ke data/macro_data.csv
+    → Print summary: date range, jumlah rows, missing values
+
+FILE YANG DIBUAT/DIMODIFIKASI:
+- core/macro_engine.py      (BARU)
+- core/signal_engine.py     (tambah macro_bar parameter)
+- core/data_engine.py       (conditional macro merge)
+- core/backtest_engine.py   (teruskan macro ke signal engine)
+- core/forward_engine.py    (teruskan macro ke signal engine)
+- config/config.py          (tambah macro params)
+- main.py                   (tambah command fetch_macro)
+
+DEPENDENCIES BARU:
+- yfinance>=0.2.0           (sudah ada di requirements)
+- requests>=2.28.0          (sudah ada di requirements, untuk CFTC download)
+
+================================================================================
+REQUIREMENTS UMUM UNTUK SEMUA FASE
+================================================================================
+
+1. BACKWARD COMPATIBILITY:
+   Semua upgrade harus opsional via config flag.
+   Jika semua flag baru = False (default), sistem berjalan PERSIS seperti sebelumnya.
+   Jangan hapus atau ubah interface yang sudah ada.
+
+2. ZERO LOOKAHEAD BIAS:
+   Semua modifikasi harus mempertahankan prinsip zero lookahead.
+   Data macro harus di-merge dengan forward-fill, bukan future-fill.
+   Model ML (XGBoost, LSTM) hanya boleh di-train dengan data sebelum titik evaluasi.
+
+3. ERROR HANDLING:
+   Setiap komponen baru harus graceful degrade.
+   Jika model file tidak ditemukan → log warning, fallback ke mode tanpa ensemble.
+   Jika macro data tidak tersedia → log warning, skip macro filter.
+   Jangan crash seluruh system karena satu komponen opsional gagal.
+
+4. LOGGING:
+   Gunakan logging standard Python, bukan print().
+   Logger name = nama class (contoh: logging.getLogger(__name__))
+   Level: DEBUG untuk detail per-bar, INFO untuk summary, WARNING untuk fallback.
+
+5. STYLE:
+   Ikuti style kode yang sudah ada: type hints lengkap, docstring singkat di setiap method.
+   Gunakan dataclass untuk container data baru (seperti ForecastResult yang sudah ada).
+   Semua parameter tunable masuk ke TradingConfig, bukan hardcode.
+
+6. TESTING:
+   Setelah implementasi setiap fase, pastikan command berikut berjalan tanpa error:
+       python main.py backtest      (dengan semua flag baru = False)
+       python main.py walkforward
+       python main.py all
+
+================================================================================
+URUTAN IMPLEMENTASI YANG DIREKOMENDASIKAN
+================================================================================
+
+Implementasikan dalam urutan FASE 1 → FASE 2 → FASE 3 → FASE 4.
+Selesaikan dan validasi setiap fase sebelum lanjut ke fase berikutnya.
+Setiap fase harus bisa di-commit secara independen.
+
+Mulai dengan FASE 1 karena paling sederhana dan memberikan value langsung
+(walk-forward + monte carlo terintegrasi) tanpa dependency baru.
+
+================================================================================
+END OF PROMPT
+================================================================================
